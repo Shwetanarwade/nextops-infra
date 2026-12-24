@@ -1,0 +1,151 @@
+name: infra
+
+on:
+  pull_request:
+    paths: ["modules/**", "environments/**", ".github/workflows/infra.yml"]
+  push:
+    branches: [main]
+    paths: ["modules/**", "environments/**", ".github/workflows/infra.yml"]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: What to run (from main)
+        type: choice
+        options: [apply, destroy]
+        default: apply
+      confirm:
+        description: To destroy, type the cluster name (nextops-dev)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  id-token: write # OIDC login to AWS, no stored access keys
+
+# Never cancel a running apply; it would leave the state half-written.
+concurrency:
+  group: infra-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  TF_VERSION: 1.17.3
+  TF_VAR_region: ${{ vars.AWS_REGION }}
+  # Repo variable, a JSON list: ["<apply role arn>","<your user arn>"]
+  TF_VAR_cluster_admin_arns: ${{ vars.CLUSTER_ADMIN_ARNS }}
+
+defaults:
+  run:
+    shell: bash # turns on pipefail, so "terraform ... | tee" can still fail
+    working-directory: environments/dev
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive -diff ../..
+      - run: terraform init -backend=false -lockfile=readonly
+      - run: terraform validate
+
+  plan:
+    needs: validate
+    # Pull requests from forks get no AWS credentials.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - run: terraform init -lockfile=readonly -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" -backend-config="region=${{ vars.AWS_REGION }}"
+      - name: Plan
+        env:
+          DESTROY: ${{ inputs.action == 'destroy' && '-destroy' || '' }}
+        # -lock=false: the plan role is read-only and cannot write the lock file
+        run: |
+          terraform plan -no-color -lock=false $DESTROY | tee plan.txt
+          { echo '```'; tail -c 900000 plan.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  # Manual only: applying starts the hourly charges, so a push never does it.
+  apply:
+    needs: plan
+    if: >-
+      github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
+      inputs.action == 'apply'
+    runs-on: ubuntu-latest
+    environment: dev # add required reviewers here for an approval gate
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-duration-seconds: 7200
+      - run: terraform init -lockfile=readonly -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" -backend-config="region=${{ vars.AWS_REGION }}"
+      - run: terraform apply -auto-approve -no-color
+      - uses: azure/setup-helm@v5
+      - name: Install the load balancer controller
+        env:
+          LBC_CHART_VERSION: 3.8.0 # keep in step with modules/eks/policies/
+        run: |
+          CLUSTER=$(terraform output -raw cluster_name)
+          VPC_ID=$(terraform output -raw vpc_id)
+          aws eks update-kubeconfig --name "$CLUSTER"
+          helm upgrade --install aws-load-balancer-controller aws-load-balancer-controller \
+            --repo https://aws.github.io/eks-charts --version "$LBC_CHART_VERSION" \
+            --namespace kube-system \
+            --set clusterName="$CLUSTER" --set region="$AWS_REGION" --set vpcId="$VPC_ID" \
+            --set serviceAccount.name=aws-load-balancer-controller \
+            --set replicaCount=1 \
+            --wait --timeout 5m
+          kubectl get nodes
+          kubectl get pods -A
+
+  destroy:
+    needs: plan
+    if: >-
+      github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
+      inputs.action == 'destroy' && inputs.confirm == 'nextops-dev'
+    runs-on: ubuntu-latest
+    environment: dev
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-duration-seconds: 7200
+      - run: terraform init -lockfile=readonly -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" -backend-config="region=${{ vars.AWS_REGION }}"
+      - name: Delete load balancers created from inside the cluster
+        # Terraform does not know about these ALBs, and they block VPC deletion.
+        run: |
+          if aws eks describe-cluster --name nextops-dev >/dev/null; then
+            aws eks update-kubeconfig --name nextops-dev
+            kubectl delete ingress --all -A --timeout=5m
+          else
+            echo "Cluster not found, nothing to clean up"
+          fi
+      - run: terraform destroy -auto-approve -no-color

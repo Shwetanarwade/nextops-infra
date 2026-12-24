@@ -1,0 +1,7 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+# Holds account-specific values
+bootstrap/terraform.tfvars
