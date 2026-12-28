@@ -1,4 +1,4 @@
-# Lets only the chatbot pod call Bedrock, and only these two models.
+# Lets only the chatbot pod call Bedrock, and only these models.
 data "aws_region" "current" {}
 
 data "aws_iam_policy_document" "chatbot" {
@@ -10,6 +10,16 @@ data "aws_iam_policy_document" "chatbot" {
       "arn:aws:bedrock:*::foundation-model/amazon.nova-lite-v1:0",
       "arn:aws:bedrock:${data.aws_region.current.region}::foundation-model/amazon.titan-embed-text-v2:0",
     ]
+  }
+  # Bedrock's newer endpoint (bedrock-mantle) has its own permission
+  statement {
+    actions   = ["bedrock-mantle:CreateInference"]
+    resources = ["arn:aws:bedrock-mantle:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:project/*"]
+    condition {
+      test     = "StringEquals"
+      variable = "bedrock-mantle:Model"
+      values   = ["openai.gpt-oss-120b"]
+    }
   }
 }
 
