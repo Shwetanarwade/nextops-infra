@@ -23,3 +23,14 @@ module "ecr" {
   name         = var.name
   repositories = var.repositories
 }
+
+module "app_access" {
+  source = "../../modules/app-access"
+
+  name                = var.name
+  cluster_name        = module.eks.cluster_name
+  namespace           = var.app_namespace
+  github_owner        = var.github_owner
+  github_repositories = var.app_github_repositories
+  ecr_repository_arns = module.ecr.repository_arns
+}

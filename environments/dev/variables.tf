@@ -8,6 +8,11 @@ variable "cluster_admin_arns" {
   type        = list(string)
 }
 
+variable "github_owner" {
+  description = "GitHub account that owns the app repos (same as this repo's)"
+  type        = string
+}
+
 # Set in terraform.tfvars
 variable "name" {
   description = "Cluster name, and prefix for all resources"
@@ -32,4 +37,14 @@ variable "node_count" {
 
 variable "repositories" {
   type = list(string)
+}
+
+variable "app_namespace" {
+  description = "Kubernetes namespace of the app"
+  type        = string
+}
+
+variable "app_github_repositories" {
+  description = "App repos whose main branch may deploy, without the owner"
+  type        = list(string)
 }

@@ -8,6 +8,7 @@ Low-cost AWS infrastructure for practising with NextOps on EKS. One environment:
 | `modules/network` | VPC with 2 public subnets, no NAT gateway |
 | `modules/eks` | EKS cluster, 2 nodes, load balancer controller permissions |
 | `modules/ecr` | One image repository per service |
+| `modules/app-access` | Role the app repos deploy with, and Bedrock access for the chatbot |
 | `environments/dev` | Calls the modules. Settings are in `terraform.tfvars` |
 | `.github/workflows/infra.yml` | The pipeline |
 
